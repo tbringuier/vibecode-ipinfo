@@ -1,0 +1,930 @@
+#!/usr/bin/python3 -I
+# ipinfo — tout sur une IP (ou votre IP) en une carte : lieu, opérateur, routage BGP, registre, réputation, chemin
+# depuis cette machine.
+# Données : RIPEstat (RIPE NCC, Amsterdam, association à but non lucratif, sans clé ni compte) ; PeeringDB (type de
+# réseau de l'AS) ; listes noires interrogées par DNS (l'IP leur est envoyée) ; liste des sorties Tor (Tor Project,
+# téléchargée en entier et gardée une heure : l'IP cherchée ne lui est pas envoyée). Local : type d'adresse, PTR,
+# route, latence. Une adresse privée ou réservée ne quitte pas la machine.
+# Sans argument : votre IP réelle, seule requête sortie par l'accès Wi-Fi / Ethernet (SO_BINDTODEVICE, hors exit node
+# Tailscale et VPN) ; toutes les autres passent par la route habituelle. --exitnode : l'IP de la route habituelle.
+
+import contextlib
+import ipaddress
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
+
+USAGE = """\
+Usage : ipinfo [-4 | -6] [-j] [--exitnode] [IP[/masque] | nom d'hôte]
+  IP/masque       195.154.137.93/32, 10.0.0.5/24, 10.0.0.5/255.255.255.0, 2001:db8::1/64 : carte de l'IP,
+                  avec son réseau (masque, plage, taille)
+  sans argument   votre IP réelle : celle de l'accès Wi-Fi / Ethernet, hors exit node Tailscale
+                  (seule cette requête-là le contourne, les infos passent par la route habituelle)
+  --exitnode      l'IP de l'exit node (la route habituelle)
+  -4, -6          IPv4 seulement, IPv6 seulement (par défaut : les deux, infos communes une seule fois)
+  -j, --json      sortie JSON (deux IP : une liste)"""
+
+RIPESTAT = "https://stat.ripe.net/data"
+SOURCEAPP = "ipinfo-sh"  # identifiant client demandé par RIPEstat (paramètre sourceapp), volontairement générique
+PEERINGDB = "https://www.peeringdb.com/api/net"
+TOR_EXITS = "https://check.torproject.org/torbulkexitlist"  # IPv4 seulement
+TOR_CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "ipinfo" / "tor-exits.txt"
+TOR_CACHE_S = 3600
+HTTP_TIMEOUT_S = 10
+RIPESTAT_SLOTS = threading.BoundedSemaphore(6)  # au-delà de ~10 requêtes simultanées par IP, RIPEstat les laisse
+# en plan jusqu'au délai (mesuré le 2026-11-23 : 11 sur 14 servies, 3 bloquées 10 s)
+RIPESTAT_TRIES_S = (5, 8)  # délai de chaque essai : RIPEstat laisse parfois une requête en plan (mesuré le 2026-11-23 :
+# la même répond en 0,2 s juste après), un second essai passe
+NAME_TRIES_S = (3, 4)  # noms des transitaires : accessoires, deux essais courts
+DNS_TIMEOUT_S = 3
+UPSTREAMS_SHOWN = 3
+LOCALISATION_LIB = Path.home() / ".local/lib/ai-ricing"  # module de whereami : accès physique (IP réelle)
+
+# Listes noires DNS : nom, zone, IPv6 prise en charge. Testées le 2026-11-23 via le résolveur du système.
+DNSBLS = (("Spamhaus", "zen.spamhaus.org", True), ("SpamCop", "bl.spamcop.net", False),
+          ("UCEPROTECT", "dnsbl-1.uceprotect.net", False), ("PSBL", "psbl.surriel.com", False))
+SPAMHAUS = {2: "SBL (spam)", 3: "SBL CSS (spam)", 4: "XBL (machine compromise)", 5: "XBL (machine compromise)",
+            6: "XBL (machine compromise)", 7: "XBL (machine compromise)", 9: "DROP (réseau détourné)"}
+SPAMHAUS_PBL = (10, 11)  # plage grand public (adresses dynamiques des FAI) : une politique, pas une sanction
+DNSBL_REFUSED = ipaddress.ip_network("127.255.255.0/24")  # refus : résolveur public, quota dépassé…
+
+RIRS = {"ripe": "RIPE NCC", "arin": "ARIN", "apnic": "APNIC", "lacnic": "LACNIC", "afrinic": "AFRINIC"}
+NET_TYPES = {"NSP": "opérateur de transit (NSP)", "Content": "contenu / hébergement", "Cable/DSL/ISP": "FAI grand public",
+             "Enterprise": "entreprise", "Educational/Research": "enseignement / recherche", "Non-Profit": "association",
+             "Route Server": "route server", "Network Services": "services réseau",
+             "Route Collector": "collecteur de routes", "Government": "administration"}
+SCOPES = {"Global": "mondial", "Regional": "régional", "Europe": "Europe", "North America": "Amérique du Nord",
+          "South America": "Amérique du Sud", "Asia Pacific": "Asie-Pacifique", "Africa": "Afrique",
+          "Australia": "Australie", "Middle East": "Moyen-Orient", "Not Disclosed": None}
+
+# Plages particulières (première correspondance) ; le reste : publique si ip.is_global, sinon réservée.
+SPECIAL = tuple((ipaddress.ip_network(net), label) for net, label in (
+    ("0.0.0.0/8", "« ce réseau », non routable"),
+    ("10.0.0.0/8", "privée (RFC 1918)"),
+    ("100.64.0.0/10", "partagée CGNAT (RFC 6598) : Tailscale, opérateurs"),
+    ("127.0.0.0/8", "boucle locale"),
+    ("169.254.0.0/16", "lien local"),
+    ("172.16.0.0/12", "privée (RFC 1918)"),
+    ("192.0.0.0/24", "réservée IETF"),
+    ("192.0.2.0/24", "documentation (RFC 5737)"),
+    ("192.168.0.0/16", "privée (RFC 1918)"),
+    ("198.18.0.0/15", "tests de performance (RFC 2544)"),
+    ("198.51.100.0/24", "documentation (RFC 5737)"),
+    ("203.0.113.0/24", "documentation (RFC 5737)"),
+    ("224.0.0.0/4", "multicast"),
+    ("255.255.255.255/32", "diffusion"),
+    ("240.0.0.0/4", "réservée (classe E)"),
+    ("::/128", "non spécifiée"),
+    ("::1/128", "boucle locale"),
+    ("fe80::/10", "lien local"),
+    ("fd7a:115c:a1e0::/48", "privée ULA : Tailscale"),
+    ("fc00::/7", "privée ULA (RFC 4193)"),
+    ("ff00::/8", "multicast"),
+    ("2001:db8::/32", "documentation (RFC 3849)"),
+))
+TAILNET = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
+
+
+def die(message):
+    sys.exit(f"ipinfo : {message}")
+
+
+class Once:
+    """Appels partagés entre les IP d'une même recherche (même AS en IPv4 et en IPv6 : une seule série de requêtes) ;
+    les appels simultanés attendent le premier."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._futures = {}
+
+    def __call__(self, fn, *args):
+        with self._lock:
+            future = self._futures.get((fn, args))
+            first = future is None
+            if first:
+                future = self._futures[(fn, args)] = Future()
+        if first:
+            try:
+                future.set_result(fn(*args))
+            except Exception as e:
+                future.set_exception(e)
+        return future.result()
+
+
+shared = Once()
+
+
+def outcome(future):
+    """Résultat d'une tâche ; None si sa source est injoignable ou répond de travers (ses lignes manqueront)."""
+    try:
+        return future.result()
+    except Exception:
+        return None
+
+
+# --- Accès : commandes locales, HTTP (curl), DNS (getent) -----------------------------------------------------------
+def run(cmd, timeout, **kw):
+    """Sortie standard d'une commande locale (même en échec) ; None si absente ou trop lente."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kw).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def fetch(url, params=(), iface=None, timeout=HTTP_TIMEOUT_S, family=None):
+    """GET par curl (happy eyeballs IPv6 / IPv4, ou family 4 / 6 imposée) ; iface : socket attachée à cette interface
+    (SO_BINDTODEVICE)."""
+    cmd = ["curl", "-fsS", "--max-time", str(timeout), "--get", url]
+    for key, value in params:
+        cmd += ["--data-urlencode", f"{key}={value}"]
+    if iface:
+        cmd += ["--interface", f"if!{iface}"]  # if! : échec plutôt que repli silencieux sur la route habituelle
+    if family:
+        cmd.append(f"--ipv{family}")
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 5)
+    except subprocess.TimeoutExpired:
+        raise OSError("délai dépassé") from None
+    if out.returncode:
+        raise OSError(out.stderr.strip() or f"curl : code {out.returncode}")
+    return out.stdout
+
+
+def ripe(call, resource=None, iface=None, family=None, tries=RIPESTAT_TRIES_S, **params):
+    query = [("sourceapp", SOURCEAPP)] + ([("resource", resource)] if resource is not None else []) + list(params.items())
+    for attempt, timeout in enumerate(tries, 1):
+        try:
+            with RIPESTAT_SLOTS:
+                return json.loads(fetch(f"{RIPESTAT}/{call}/data.json", query, iface, timeout, family))["data"]
+        except OSError:
+            if attempt == len(tries):
+                raise
+
+
+def getent(database, key):
+    """Champs des lignes de getent (résolveur du système, /etc/hosts compris) ; None si délai dépassé."""
+    out = run(["getent", database, key], DNS_TIMEOUT_S)
+    return None if out is None else [line.split() for line in out.splitlines() if line.strip()]
+
+
+def address(text):
+    return ipaddress.ip_address(text.split("%")[0])
+
+
+# --- Adresse cherchée --------------------------------------------------------------------------------------------
+def physical_uplink():
+    """Interface Wi-Fi / Ethernet de la route par défaut, hors exit node et VPN (module localisation de whereami) ;
+    None sans accès de ce type (ou sans le module) : la route habituelle sert alors."""
+    sys.path.insert(0, str(LOCALISATION_LIB))
+    try:
+        import localisation
+        from gi.repository import GLib, NM
+    except ImportError:  # la carte le dit : « votre IP publique » au lieu de « votre IP réelle »
+        return None
+    try:
+        return localisation.uplink(NM.Client.new(None))
+    except GLib.Error:  # NetworkManager injoignable
+        return None
+
+
+def unmapped(ip):
+    """::ffff:1.2.3.4 → 1.2.3.4"""
+    return ip.ipv4_mapped if ip.version == 6 and ip.ipv4_mapped else ip
+
+
+def my_ip(iface=None, family=None):
+    """Votre IP vue par RIPEstat, par la route habituelle ou par iface, en IPv4 ou IPv6 (sans cette famille sur
+    l'accès : échec immédiat)."""
+    return unmapped(ipaddress.ip_address(ripe("whats-my-ip", iface=iface, family=family)["ip"]))
+
+
+def parse_ip(text):
+    """IP seule ou avec son masque (195.154.137.93/32, 10.0.0.5/255.255.255.0, 2001:db8::1/64) → (IP, réseau ou None).
+    ValueError si ce n'est pas une IP."""
+    addr, slash, _ = text.partition("/")
+    ip = unmapped(ipaddress.ip_address(addr))  # ip_address garde l'éventuel %interface d'une IPv6 lien local
+    if not slash:
+        return ip, None
+    net = ipaddress.ip_interface(text).network
+    if net.version != ip.version:  # ::ffff:1.2.3.4/120 → réseau IPv4 1.2.3.0/24
+        net = ipaddress.ip_network(f"{ip}/{max(net.prefixlen - 96, 0)}", strict=False)
+    return ip, net
+
+
+def resolve(target, families):
+    """([IP de chaque famille demandée], nom d'hôte demandé ou None, réseau donné avec l'IP ou None). Nom résolu par le
+    système (A et AAAA) ; plusieurs adresses d'une famille : la première."""
+    try:
+        ip, network = parse_ip(target)
+    except ValueError:
+        if "/" in target:
+            die(f"« {target} » : IP/masque invalide (ex. 195.154.137.93/32, 10.0.0.5/255.255.255.0, 2001:db8::1/64)")
+        rows = getent("ahosts", target)
+        if not rows:
+            die(f"« {target} » n'est ni une IP ni un nom d'hôte résolvable")
+        found = {}
+        for row in rows:
+            ip = unmapped(address(row[0]))
+            found.setdefault(ip.version, ip)
+        if not (ips := [found[f] for f in families if f in found]):
+            die(f"« {target} » n'a pas d'adresse IPv{families[0]}")
+        return ips, target, None
+    if ip.version not in families:
+        die(f"-{families[0]} : {target} est une adresse IPv{ip.version}")
+    return [ip], None, network
+
+
+def address_kind(ip):
+    for net, label in SPECIAL:
+        if ip.version == net.version and ip in net:
+            return label
+    return f"IPv{ip.version} publique" if ip.is_global else "réservée, non routable"
+
+
+# --- Tâches : chacune renvoie un dict de champs de la fiche (clés à la ipinfo.io quand elles existent) -------------
+def ptr(ip):
+    rows = getent("hosts", str(ip))
+    return {"hostname": rows[0][1]} if rows and len(rows[0]) > 1 else {}
+
+
+def forward_confirmed(host, ip):
+    """FCrDNS : le nom du PTR renvoie-t-il vers cette IP ?"""
+    rows = getent("ahosts", host)
+    return {"fcrdns": None if rows is None else any(address(r[0]) == ip for r in rows)}
+
+
+def cname_chain(name, version):
+    """Nom demandé puis ses alias CNAME jusqu'au nom final (dig ; getent ne donne que le nom final)."""
+    out = run(["dig", "+noall", "+answer", "+time=2", "+tries=1", name, "AAAA" if version == 6 else "A"], DNS_TIMEOUT_S)
+    chain = [name]
+    for fields in (line.split() for line in (out or "").splitlines()):
+        if len(fields) == 5 and fields[3] == "CNAME":
+            chain.append(fields[4].rstrip("."))
+    return {"cname": chain}
+
+
+def exit_node_name():
+    try:
+        peers = json.loads(run(["tailscale", "status", "--json"], 3) or "")["Peer"] or {}
+    except (ValueError, KeyError, TypeError):
+        return None
+    return next((p.get("HostName") for p in peers.values() if p.get("ExitNode")), None)
+
+
+def route(ip, oif=None):
+    """Chemin que prendrait un paquet vers ip (ip route get : aucun paquet envoyé)."""
+    try:
+        r = json.loads(run(["ip", "-j", "route", "get", str(ip), *(["oif", oif] if oif else [])], 3) or "[]")[0]
+    except (ValueError, IndexError):
+        return {}
+    dev = r.get("dev", "?")
+    if r.get("type") == "local":
+        return {"route": "cette machine"}
+    if dev == "tailscale0":
+        if any(ip.version == net.version and ip in net for net in TAILNET):
+            return {"route": "tailscale0 · tailnet"}
+        name = shared(exit_node_name)
+        return {"route": f"tailscale0 · exit node « {name} »" if name else "tailscale0 · exit node", "via_tunnel": True}
+    text = f"{dev} via {r['gateway']}" if r.get("gateway") else f"{dev} · réseau local"
+    return {"route": text, "via_tunnel": dev.startswith(("tun", "wg", "ppp"))}
+
+
+def ping(ip):
+    out = run(["ping", "-q", "-n", "-c", "3", "-i", "0.2", "-W", "1", "-w", "3", str(ip)], 5,
+              env={**os.environ, "LC_ALL": "C"}) or ""
+    loss = re.search(r"([\d.]+)% packet loss", out)
+    rtt = re.search(r"= [\d.]+/([\d.]+)/", out)
+    return {"loss_pct": float(loss.group(1)), "latency_ms": float(rtt.group(1)) if rtt else None} if loss else {}
+
+
+def prefix_overview(ip):
+    d = ripe("prefix-overview", ip)
+    asns = [{"asn": a["asn"], "holder": a["holder"]} for a in d.get("asns") or []]
+    return {"org": " / ".join(f"AS{a['asn']} {a['holder']}" for a in asns) or None, "asns": asns,
+            "announced": bool(d.get("announced")), "prefix": d.get("resource") if d.get("announced") else None,
+            "allocation": ((d.get("block") or {}).get("desc") or "").strip() or None}
+
+
+def geo(ip):
+    located = ripe("maxmind-geo-lite", ip).get("located_resources") or [{}]
+    g = (located[0].get("locations") or [{}])[0]
+    lat, lon = g.get("latitude") or 0, g.get("longitude") or 0
+    return {"city": g.get("city") or None, "country": g.get("country") if g.get("country") not in (None, "", "?") else None,
+            "loc": f"{lat},{lon}" if lat or lon else None}  # 0,0 : position inconnue (anycast…)
+
+
+def abuse(ip):
+    return {"abuse": ", ".join(ripe("abuse-contact-finder", ip).get("abuse_contacts") or []) or None}
+
+
+def whois(ip):
+    """Bloc le plus précis, chez le bon RIR (formats RIPE / APNIC / AFRINIC, ARIN, LACNIC)."""
+    d = ripe("whois", ip)
+    first = {}  # première valeur de chaque clé, fiches dans l'ordre (ARIN : réseau, abuse, organisation)
+    for record in d.get("records") or []:
+        for kv in record:
+            first.setdefault(kv["key"].lower(), kv["value"])
+    holder = next((first[k] for k in ("descr", "organization", "orgname", "org-name", "owner") if first.get(k)), None)
+    authority = (d.get("authorities") or [""])[0]
+    return {"netname": first.get("netname"),
+            "holder": holder and re.sub(r"\s*\([A-Z0-9-]+\)$", "", holder),  # ARIN : « Google LLC (GOGL) »
+            "range": first.get("inetnum") or first.get("inet6num") or first.get("netrange"),
+            "status": first.get("status") or first.get("nettype"),
+            "rir": RIRS.get(authority, authority.upper() or None),
+            "reg_country": (first.get("country") or "").upper() or None,
+            "created": (first.get("created") or first.get("regdate") or "")[:10] or None}
+
+
+def block_size(block):
+    text = block.get("inetnum") or block.get("inet6num") or ""
+    try:
+        if "/" in text:
+            return ipaddress.ip_network(text, strict=False).num_addresses
+        low, high = (ipaddress.ip_address(part.strip()) for part in text.split("-"))
+        return int(high) - int(low) + 1
+    except ValueError:
+        return None
+
+
+def parent_block(ip):
+    """Bloc parent dans la base RIPE (allocation du LIR), hors blocs génériques de l'IANA / du RIPE."""
+    blocks = [b for b in ripe("address-space-hierarchy", ip).get("less_specific") or []
+              if b.get("status") != "ALLOCATED UNSPECIFIED" and block_size(b)]
+    if not blocks:
+        return {}
+    b = min(blocks, key=block_size)
+    return {"parent": {"netname": b.get("netname"), "range": b.get("inetnum") or b.get("inet6num"),
+                       "status": b.get("status")}}
+
+
+def routing_status(ip, version):
+    d = ripe("routing-status", ip)
+    vis = (d.get("visibility") or {}).get(f"v{version}") or {}
+    first_seen = (d.get("first_seen") or {}).get("time")
+    return {"visibility": {"seen": vis["ris_peers_seeing"], "total": vis["total_ris_peers"]}
+            if vis.get("total_ris_peers") else None,
+            "first_seen": first_seen[:10] if first_seen else None,
+            "irr": sorted({src for o in d.get("origins") or [] for src in o.get("route_objects") or []})}
+
+
+def rpki(overview):
+    if not overview["announced"]:
+        return {}
+    result = []
+    for a in overview["asns"]:
+        d = ripe("rpki-validation", a["asn"], prefix=overview["prefix"])
+        result.append({"asn": a["asn"], "status": d.get("status"),
+                       "roas": [{k: r.get(k) for k in ("origin", "prefix", "max_length", "validity")}
+                                for r in d.get("validating_roas") or []]})
+    return {"rpki": result}
+
+
+def as_size(asn):
+    counts = ripe("ris-prefixes", f"AS{asn}", list_prefixes="false")["counts"]
+    return {"as_prefixes": {"v4": counts["v4"]["originating"], "v6": counts["v6"]["originating"]}}
+
+
+def short_name(holder):
+    """« TWELVE99 Arelion Sweden AB » → « Arelion Sweden » ; « COGENT-174 - Cogent Communications, LLC » → « Cogent
+    Communications ». Sans description : le nom tel quel."""
+    m = re.match(r"[A-Z0-9][A-Z0-9._-]*\s+(?:-\s+)?(.+)", holder)
+    name = (m.group(1) if m else holder).split(",")[0]
+    return re.sub(r"\s+(AB|AG|BV|B\.V\.|Co\.?|Corp\.?|GmbH|Inc\.?|LLC|Ltd\.?|S\.?A\.?S?|S\.?p\.?A\.?)$", "", name,
+                  flags=re.IGNORECASE).strip()
+
+
+def as_name(asn):
+    try:
+        return short_name(ripe("as-overview", f"AS{asn}", tries=NAME_TRIES_S).get("holder") or "") or None
+    except Exception:  # nom facultatif : le numéro d'AS suffit
+        return None
+
+
+def upstreams(asn):
+    """Voisins en amont (transitaires) les plus vus par les collecteurs RIS, avec leur nom."""
+    left = sorted((n for n in ripe("asn-neighbours", f"AS{asn}").get("neighbours") or [] if n.get("type") == "left"),
+                  key=lambda n: -n.get("power", 0))
+    top = [n["asn"] for n in left[:UPSTREAMS_SHOWN]]
+    with ThreadPoolExecutor(max(len(top), 1)) as pool:
+        names = list(pool.map(as_name, top))
+    return {"upstreams": [{"asn": a, "name": name} for a, name in zip(top, names)], "upstreams_total": len(left)}
+
+
+def peeringdb(asn):
+    # asn__in : liste vide si l'AS est absent (asn= répondrait 404)
+    data = json.loads(fetch(PEERINGDB, [("asn__in", asn)])).get("data") or []
+    if not data:
+        return {"peeringdb": False}
+    net = data[0]
+    types = net.get("info_types") or ([net["info_type"]] if net.get("info_type") else [])
+    return {"peeringdb": True, "as_type": [NET_TYPES.get(t, t) for t in types] or None,
+            "as_scope": SCOPES.get(net.get("info_scope"), net.get("info_scope")) or None, "as_ixps": net.get("ix_count")}
+
+
+def dnsbl(ip, zone):
+    """Réponses d'une liste noire DNS (vide : absente) ; None si la requête n'aboutit pas."""
+    rows = getent("ahostsv4", f"{ip.reverse_pointer.rsplit('.', 2)[0]}.{zone}")
+    return None if rows is None else {ipaddress.ip_address(r[0]) for r in rows}
+
+
+def blocklists(answers):
+    listed, checked, unchecked, pbl = [], [], [], False
+    for name, codes in answers:
+        if codes is None or any(c in DNSBL_REFUSED for c in codes):
+            unchecked.append(name)
+            continue
+        checked.append(name)
+        last = {c.packed[-1] for c in codes}
+        if name == "Spamhaus":
+            pbl = bool(last & set(SPAMHAUS_PBL))
+            listed += sorted({f"Spamhaus {SPAMHAUS.get(n, f'code {n}')}" for n in last - set(SPAMHAUS_PBL)})
+        elif codes:
+            listed.append(name)
+    return {"listed": listed, "checked": checked, "unchecked": unchecked, "pbl": pbl}
+
+
+def tor_exits():
+    """Sorties Tor actuelles (liste complète du Tor Project, en cache une heure ; ancienne liste si injoignable)."""
+    with contextlib.suppress(OSError):
+        if time.time() - TOR_CACHE.stat().st_mtime < TOR_CACHE_S:
+            return set(TOR_CACHE.read_text().split())
+    try:
+        text = fetch(TOR_EXITS)
+        if not text.strip():
+            raise OSError("liste vide")
+        TOR_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = TOR_CACHE.with_suffix(".tmp")
+        tmp.write_text(text)
+        tmp.replace(TOR_CACHE)
+    except OSError:
+        try:
+            text = TOR_CACHE.read_text()
+        except OSError:
+            return None
+    return set(text.split())
+
+
+def tor_exit(ip):
+    exits = tor_exits() if ip.version == 4 else None
+    return {"tor": None if exits is None else str(ip) in exits}
+
+
+# --- Collecte : tout en parallèle, chaque tâche dépendante attend seulement ce qu'il lui faut ----------------------
+class Progress:
+    """Tâches lancées et terminées, pour l'animation d'attente."""
+
+    def __init__(self):
+        self.done = self.total = 0
+        self._lock = threading.Lock()
+
+    def track(self, future):
+        with self._lock:
+            self.total += 1
+        future.add_done_callback(self._finished)
+        return future
+
+    def _finished(self, _future):
+        with self._lock:
+            self.done += 1
+
+
+def lookup(target, exitnode, families, progress):
+    """(fiches des IP cherchées, une par famille ; notes communes de l'en-tête). Tout part en parallèle, chaque tâche
+    dépendante attend seulement ce qu'il lui faut."""
+    with ThreadPoolExecutor(max_workers=96) as pool:  # un fil par tâche : certaines attendent le résultat d'une autre
+
+        def go(fn, *args):
+            return progress.track(pool.submit(fn, *args))
+
+        def after(future, fn):
+            return go(lambda: fn(future.result()))
+
+        iface = name = mode = network = None
+        if target is None:
+            # IP réelle : seules ces requêtes-là sortent par l'accès physique. --exitnode, ou pas d'accès Wi-Fi /
+            # Ethernet : celles de la route habituelle.
+            iface = None if exitnode else physical_uplink()
+            mine = {f: go(my_ip, iface, f) for f in families}
+            usual = {f: go(my_ip, None, f) for f in families} if iface else {}  # exit node, montré à côté
+            ips = [ip for f in families if (ip := outcome(mine[f]))]
+            if not ips:
+                ipv = "IP" if len(families) > 1 else f"IPv{families[0]}"
+                die(f"{ipv} introuvable par {iface} (pas d'{ipv} sur cet accès ? RIPEstat injoignable ?) ; celle de "
+                    f"l'exit node : ipinfo {'' if len(families) > 1 else f'-{families[0]} '}--exitnode" if iface
+                    else f"{ipv} publique introuvable (RIPEstat injoignable ?)")
+            mode = "real" if iface else "exitnode" if exitnode else "public"
+            where = "l'accès Wi-Fi / Ethernet" if iface else "cette connexion"
+            notes = [(f"IPv{f}", [[S(f"aucune sur {where}", DIM)]]) for f in families if f not in {ip.version for ip in ips}]
+        else:
+            ips, name, network = resolve(target, families)
+            missing = [f for f in families if f not in {ip.version for ip in ips}] if name else []
+            notes = [(f"IPv{f}", [[S(f"aucune (pas d'enregistrement {'A' if f == 4 else 'AAAA'})", DIM)]]) for f in missing]
+
+        def start(ip):
+            """Lance les tâches d'une IP ; renvoie la fonction qui attend et assemble sa fiche."""
+            s = str(ip)
+            info = {"ip": s, "kind": address_kind(ip), "public": ip.is_global, "mine": mode}
+            if network:  # IP donnée avec son masque
+                info.update(network=str(network), netmask=str(network.netmask))
+            hostname = go(ptr, ip)
+            tasks = [hostname, after(hostname, lambda h: forward_confirmed(h["hostname"], ip) if h.get("hostname") else {}),
+                     go(route, ip, iface)]
+            if name:
+                tasks.append(go(cname_chain, name, ip.version))
+            if target is not None:
+                tasks.append(go(ping, ip))
+            lists, overview, geo_f = [], None, None
+            if ip.is_global:  # rien ne sort pour une adresse privée ou réservée
+                overview, geo_f, whois_f = go(prefix_overview, s), go(geo, s), go(whois, s)
+                first_asn = lambda o: o["asns"][0]["asn"]  # noqa: E731 (détails de l'AS : la première origine)
+                tasks += [overview, geo_f, whois_f, go(abuse, s), go(routing_status, s, ip.version), go(tor_exit, ip),
+                          after(overview, rpki),
+                          after(overview, lambda o: shared(as_size, first_asn(o)) if o["asns"] else {}),
+                          after(overview, lambda o: shared(upstreams, first_asn(o)) if o["asns"] else {}),
+                          after(overview, lambda o: shared(peeringdb, first_asn(o)) if o["asns"] else {}),
+                          after(whois_f, lambda w: parent_block(s) if w["rir"] == "RIPE NCC" else {})]
+                lists = [(n, go(dnsbl, ip, zone)) for n, zone, v6 in DNSBLS if v6 or ip.version == 4]
+
+            def finish():
+                for future in tasks:
+                    info.update(outcome(future) or {})
+                if lists:
+                    info["blocklists"] = blocklists([(n, outcome(f)) for n, f in lists])
+                failed = bool(overview) and outcome(overview) is None and outcome(geo_f) is None
+                return {k: v for k, v in info.items() if v is not None}, failed
+
+            return finish
+
+        results = [finish() for finish in [start(ip) for ip in ips]]
+        if (public := [failed for info, failed in results if info["public"]]) and all(public):
+            die("RIPEstat injoignable")
+        infos = [info for info, _ in results]
+        if iface:  # IP réelle : celles de la route habituelle (exit node, VPN) à côté, communes aux fiches
+            reals = {info["ip"] for info in infos}
+            via = [str(ip) for f in families if (ip := outcome(usual[f])) and str(ip) not in reals]
+            tunnel = {"ips": via, "route": route(ipaddress.ip_address(via[0]), None).get("route")} if via else False
+            for info in infos:
+                info["tunnel"] = tunnel
+    return infos, notes
+
+
+# --- Affichage -----------------------------------------------------------------------------------------------------
+DIM, BOLD, OK, BAD, WARN = "2", "1", "32", "31", "33"
+BAR_WIDTH = 20
+
+
+def S(text, color="", url=None):
+    """Segment de valeur : texte, couleur SGR, lien."""
+    return (str(text), color, url)
+
+
+def number(n):
+    return f"{n:,}".replace(",", " ")
+
+
+def plural(n, word, words=None):
+    return f"{number(n)} {word if n <= 1 else words or word + 's'}"
+
+
+def flag(cc):
+    """Code pays ISO → drapeau (indicateurs régionaux)."""
+    return "".join(chr(0x1F1E6 + ord(c) - ord("A")) for c in cc) if re.fullmatch(r"[A-Z]{2}", cc) else ""
+
+
+def prefix_size(prefix):
+    net = ipaddress.ip_network(prefix, strict=False)
+    if net.version == 6 and net.prefixlen <= 64:
+        return f"{plural(2 ** (64 - net.prefixlen), 'réseau', 'réseaux')} /64"
+    return plural(net.num_addresses, "adresse")
+
+
+def joined(segments_list, sep=" · "):
+    out = []
+    for i, segs in enumerate(segments_list):
+        out += ([S(sep, DIM)] if i else []) + segs
+    return out
+
+
+def as_lines(rows):
+    """[(libellé, segments)] → [(libellé, [lignes de segments])] : les lignes d'un même libellé regroupées (AS et RPKI
+    d'un préfixe à plusieurs origines)."""
+    out = []
+    for label, segs in rows:
+        if out and out[-1][0] == label:
+            out[-1][1].append(segs)
+        else:
+            out.append((label, [segs]))
+    return out
+
+
+def build(info, alone=True):
+    """Carte d'une IP : (titre (IP, qualificatif), en-tête, sections, liens) ; en-tête et sections en lignes
+    (libellé, [lignes de segments]). alone : seule IP de la carte (sinon fusionnée avec celle de l'autre famille)."""
+    mine = {"public": "votre IP publique",
+            "real": "votre IP réelle" + (", hors exit node" if info.get("tunnel") else ""),
+            "exitnode": "IP de votre exit node" if info.get("via_tunnel") else "votre IP publique (aucun exit node actif)",
+            }.get(info.get("mine"))
+    title = (info["ip"], mine or info["kind"])
+    head = []
+    if cidr := info.get("network"):  # IP donnée avec son masque : le réseau qu'il décrit
+        net = ipaddress.ip_network(cidr)
+        mask = [S(f" · {net.netmask}")] if net.version == 4 else []
+        extent = "adresse seule" if net.num_addresses == 1 else f"{net[0]} – {net[-1]} · {prefix_size(cidr)}"
+        head.append(("Masque", [S(f"/{net.prefixlen}", BOLD), *mask, S(f" · {extent}", DIM)]))
+    if len(info.get("cname", [])) > 1:
+        head.append(("Nom", [S(" → ".join(info["cname"]), DIM)]))
+    if host := info.get("hostname"):
+        check = {True: [S("  ✓ confirmé", OK)], False: [S("  ✗ ne renvoie pas vers cette IP", WARN)]}
+        head.append(("PTR", [S(host, DIM), *check.get(info.get("fcrdns"), [])]))
+    if not info["public"]:
+        head.append(("Note", [S("adresse non publique : rien n'est demandé en ligne", DIM)]))
+
+    sections = []
+
+    def section(title, rows):
+        if rows := [r for r in rows if r]:
+            sections.append((title, as_lines(rows)))
+
+    # Localisation (géoloc GeoLite servie par RIPEstat)
+    country, loc = info.get("country"), info.get("loc")
+    place = " · ".join(x for x in (info.get("city"), country and f"{flag(country)} {country}".strip()) if x)
+    osm = None
+    if loc:
+        lat, lon = loc.split(",")
+        osm = f"https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=11/{lat}/{lon}"
+    section("📍 Localisation", [place and ("Lieu", [S(place, BOLD)]), loc and ("Position", [S(loc.replace(",", ", "), "93", osm)])])
+
+    # Opérateur : AS d'origine, puis (première origine) type, taille, transitaires
+    rows = [("AS", [S(f"AS{a['asn']} {a['holder']}", "35", f"https://bgp.tools/as/{a['asn']}")]) for a in info.get("asns", [])]
+    asn = info["asns"][0]["asn"] if info.get("asns") else None
+    if info.get("peeringdb") is False:
+        rows.append(("Type", [S("absent de PeeringDB", DIM)]))
+    elif info.get("peeringdb"):
+        extra = [x for x in (info.get("as_scope"), info.get("as_ixps") and f"{info['as_ixps']} IXP") if x]
+        kind = ", ".join(info.get("as_type") or ["type non renseigné"])
+        rows.append(("Type", [S(kind[0].upper() + kind[1:], "36", f"https://www.peeringdb.com/asn/{asn}"),
+                              *([S(" · " + " · ".join(extra), DIM)] if extra else [])]))
+    if p := info.get("as_prefixes"):
+        rows.append(("Taille", [S(" · ".join(x for x in (p["v4"] and f"{plural(p['v4'], 'préfixe')} IPv4",
+                                                           p["v6"] and f"{plural(p['v6'], 'préfixe')} IPv6") if x)
+                                  or "aucun préfixe annoncé")]))
+    if ups := info.get("upstreams"):
+        more = info.get("upstreams_total", 0) - len(ups)
+        rows.append(("Transit", joined([[S(f"AS{u['asn']}" + (f" {u['name']}" if u.get("name") else ""), "35",
+                                           f"https://bgp.tools/as/{u['asn']}")] for u in ups])
+                     + ([S(f"  +{more}", DIM)] if more > 0 else [])))
+    section("🏢 Opérateur", rows)
+
+    # Routage BGP
+    rows = []
+    if info.get("announced"):
+        pfx = info["prefix"]
+        rows.append(("Préfixe", [S(pfx, "92", f"https://bgp.tools/prefix/{pfx}"), S(f" · {prefix_size(pfx)}", DIM)]))
+        for r in info.get("rpki", []):
+            status, roas = r.get("status") or "", r.get("roas") or []
+            roa = next((x for x in roas if x.get("validity") == "valid"), roas[0] if roas else None)
+            detail = S(f" · ROA AS{roa['origin']} {roa['prefix']} max /{roa['max_length']}", DIM) if roa else S("")
+            who = [S(f"AS{r['asn']} ", DIM)] if len(info["rpki"]) > 1 else []
+            if status == "valid":
+                rows.append(("RPKI", [*who, S("✓ valide", OK), detail]))
+            elif status.startswith("invalid"):
+                rows.append(("RPKI", [*who, S("✗ invalide : annonce refusée par les réseaux qui filtrent", BAD), detail]))
+            else:
+                rows.append(("RPKI", [*who, S("– aucun ROA : annonce non protégée", WARN)]))
+        if vis := info.get("visibility"):
+            ratio = vis["seen"] / vis["total"]
+            since = [S(f" · annoncé depuis le {info['first_seen']}", DIM)] if info.get("first_seen") else []
+            rows.append(("Visibilité", [S(f"{vis['seen']}/{vis['total']} pairs RIS", OK if ratio >= .9 else WARN if ratio >= .5 else BAD), *since]))
+        if "irr" in info:
+            rows.append(("IRR", [S("✓ objet route", OK), S(f" ({', '.join(info['irr'])})", DIM)] if info["irr"]
+                         else [S("– aucun objet route", WARN)]))
+    elif info.get("announced") is False:
+        rows.append(("Préfixe", [S("non annoncé dans BGP", BAD)]))
+    section("🧭 Routage", rows)
+
+    # Registre (whois du RIR)
+    rows = []
+    if info.get("netname"):
+        rows.append(("Bloc", [S(info["netname"], BOLD), *(S(f" · {info[k]}", DIM) for k in ("range", "status") if info.get(k))]))
+    if info.get("holder"):
+        rows.append(("Titulaire", [S(info["holder"])]))
+    if (parent := info.get("parent")) and parent.get("netname") != info.get("netname"):
+        rows.append(("Parent", [S(parent["netname"]), *(S(f" · {parent[k]}", DIM) for k in ("range", "status") if parent.get(k))]))
+    if rir := info.get("rir") or info.get("allocation"):
+        cc = info.get("reg_country")
+        rows.append(("RIR", [S(rir), *([S(f" · enregistré en {flag(cc)} {cc}".replace("  ", " "))] if cc and cc != country else []),
+                             *([S(f" · créé le {info['created']}", DIM)] if info.get("created") else [])]))
+    if info.get("abuse"):
+        rows.append(("Abuse", [S(info["abuse"], "33")]))
+    section("📇 Registre", rows)
+
+    # Réputation
+    rows = []
+    if bl := info.get("blocklists"):
+        segs = [S("✗ " + ", ".join(bl["listed"]), BAD)] if bl["listed"] else \
+            [S("✓ aucune", OK), *([S(f" · {', '.join(bl['checked'])}", DIM)] if bl["checked"] else [])]
+        if not bl["checked"]:
+            segs = [S("non vérifiées", DIM)]
+        elif bl["unchecked"]:
+            segs.append(S(f" · non vérifié : {', '.join(bl['unchecked'])}", DIM))
+        if bl["pbl"]:
+            segs.append(S(" · plage grand public (Spamhaus PBL)", DIM))
+        rows.append(("Listes noires", segs))
+    if info["public"] and (alone or ":" not in info["ip"]):  # carte v4 + v6 : la liste Tor ne vaut que pour l'IPv4
+        tor = info.get("tor")
+        rows.append(("Tor", [S("✗ sortie Tor", BAD)] if tor else [S("✓ pas une sortie Tor", OK)] if tor is False
+                     else [S("liste IPv4 seulement" if ":" in info["ip"] else "liste indisponible", DIM)]))
+    section("🚦 Réputation", rows)
+
+    # Connexion (votre IP) ou chemin depuis cette machine (autre IP)
+    rows = []
+    if info.get("route"):
+        off = [S(" · hors exit node", DIM)] if info.get("mine") == "real" and info.get("tunnel") else []
+        rows.append(("Sortie" if info.get("mine") else "Route", [S(info["route"]), *off]))
+    if "tunnel" in info:  # IP réelle : celles de la route habituelle à côté
+        t = info["tunnel"]
+        if not t:
+            rows.append(("Exit node", [S("aucun : sortie directe", DIM)]))
+        else:
+            via = t.get("route") or ""
+            label = "Exit node" if via.startswith("tailscale0") else "Tunnel"
+            via = re.sub(r"^tailscale0 · exit node\s*", "", via)  # le libellé le dit déjà : reste « nom »
+            rows.append((label, [*joined([[S(ip, "96")] for ip in t["ips"]]), *([S(f" · {via}", DIM)] if via else []),
+                                 S("  → ipinfo --exitnode", DIM)]))
+    if "loss_pct" in info:
+        ms, loss = info.get("latency_ms"), info["loss_pct"]
+        if ms is None:
+            rows.append(("Latence", [S("pas de réponse au ping (ICMP filtré ?)", WARN)]))
+        else:
+            rows.append(("Latence", [S(f"{ms:.1f} ms".replace(".", ","), OK if ms < 50 else WARN if ms < 150 else BAD),
+                                     S(f" · {loss:g} % de perte", BAD if loss else DIM)]))
+    section("🔌 Connexion" if info.get("mine") else "🔌 Depuis cette machine", rows)
+
+    links = []
+    if info["public"]:
+        links.append(("RIPEstat", f"https://stat.ripe.net/resource/{info['ip']}"))
+        if info.get("announced"):
+            links.append(("bgp.tools", f"https://bgp.tools/prefix/{info['prefix']}"))
+    return title, as_lines(head), sections, links
+
+
+def merge(cards):
+    """Une carte pour plusieurs IP (IPv4 et IPv6) : une ligne commune quand la valeur est la même, sinon une ligne par
+    IP, précédée de sa famille."""
+    if len(cards) == 1:
+        (ip, label), head, sections, links = cards[0]
+        return [S(ip, "1;96"), S(f"  {label}", DIM)], head, sections, links
+    tags = [f"v{ipaddress.ip_address(card[0][0]).version}" for card in cards]
+
+    def ordered(key_lists):
+        """Union des clés en gardant l'ordre de chaque liste."""
+        order = []
+        for keys in key_lists:
+            prev = None
+            for key in keys:
+                if key not in order:
+                    order.insert(order.index(prev) + 1 if prev is not None else 0, key)
+                prev = key
+        return order
+
+    def rows(row_lists):
+        maps = [dict(r) for r in row_lists]
+        out = []
+        for label in ordered([[label for label, _ in r] for r in row_lists]):
+            values = [(tag, m[label]) for tag, m in zip(tags, maps) if label in m]
+            if len(values) == len(maps) and all(lines == values[0][1] for _, lines in values):
+                out.append((label, values[0][1]))
+            else:
+                out.append((label, [[S(f"{tag if i == 0 else '':<4}", DIM), *line]
+                                    for tag, lines in values for i, line in enumerate(lines)]))
+        return out
+
+    kinds = list(dict.fromkeys(card[0][1] for card in cards))
+    kind = "IPv4 et IPv6 publiques" if kinds == ["IPv4 publique", "IPv6 publique"] else " · ".join(kinds)
+    title = joined([[S(card[0][0], "1;96")] for card in cards]) + [S(f"  {kind}", DIM)]
+    sections = [(name, rows([dict(card[2]).get(name, []) for card in cards]))
+                for name in ordered([[name for name, _ in card[2]] for card in cards])]
+    links = [(f"{name} {tag}", url) for tag, card in zip(tags, cards) for name, url in card[3]]
+    return title, rows([card[1] for card in cards]), sections, links
+
+
+def fancy_terminal():
+    """Couleurs et liens cliquables (OSC 8) : seulement vers un terminal, ni console Linux, ni NO_COLOR."""
+    return sys.stdout.isatty() and os.environ.get("TERM") not in (None, "dumb", "linux") and "NO_COLOR" not in os.environ
+
+
+def sgr(codes, text):
+    return f"\033[{codes}m{text}\033[0m" if codes else text
+
+
+def hyperlink(url, text):
+    """Lien OSC 8 (Konsole : simple clic, AllowEscapedLinks et OpenLinksByDirectClickEnabled dans le profil)."""
+    return f"\033]8;;{url}\033\\{text}\033]8;;\033\\"
+
+
+def paint(segments, fancy=True):
+    if not fancy:
+        return "".join(text for text, _, _ in segments)
+    return "".join(hyperlink(url, sgr(";".join(filter(None, ("4", color))), text)) if url else sgr(color, text)
+                   for text, color, url in segments)
+
+
+def labelled(rows):
+    """[(libellé, [lignes])] → [(libellé ou "" pour les lignes suivantes, segments)]"""
+    return [(label if i == 0 else "", segs) for label, lines in rows for i, segs in enumerate(lines)]
+
+
+def print_card(title, head, sections, links):
+    """Carte : barre colorée à gauche (pas de bord droit : rien à aligner sur la largeur des emoji)."""
+    bar = sgr("36", "│")
+    width = max(len(label) for _, rows in sections for label, _ in rows) if sections else 0
+    head_width = max((len(label) for label, _ in head), default=0)
+    print(f"{sgr('36', '╭─')} 🌐 {paint(title)}")
+    for label, segs in labelled(head):
+        print(f"{bar}    {sgr(DIM, label.ljust(head_width))} {paint(segs)}")
+    for name, rows in sections:
+        print(bar)
+        print(f"{sgr('36', '├─')} {sgr(BOLD, name)}")
+        for label, segs in labelled(rows):
+            print(f"{bar}  {sgr(DIM, label.ljust(width))}  {paint(segs)}")
+    tail = " · ".join(hyperlink(url, sgr("4;94", f"{name} ↗")) for name, url in links)
+    print(f"{sgr('36', '╰─')}" + (f" 🔎 {tail}" if tail else ""))
+
+
+def print_plain(title, head, sections, links):
+    """Texte brut (redirection, script) : une ligne par info, sans sections."""
+    rows = labelled([("IP", [title]), *head, *(row for _, section_rows in sections for row in section_rows)])
+    rows = [(label, paint(segs, False).strip()) for label, segs in rows] + links
+    width = max(len(label) for label, _ in rows)
+    b, r = ("\033[1m", "\033[0m") if sys.stdout.isatty() and "NO_COLOR" not in os.environ else ("", "")
+    for label, value in rows:
+        print(f"{b}{label:<{width}}{r}  {value}")
+
+
+@contextlib.contextmanager
+def waiting(text, progress):
+    """« texte. .. ... .... » et barre de progression (sources reçues / lancées), animés sur stderr pendant le bloc,
+    effacés à la fin (erreurs et sys.exit compris)."""
+    stop = threading.Event()
+
+    def animate():
+        n = 0
+        while True:
+            line = sgr(DIM, f"  {text}{'.' * (n // 2 % 4 + 1):<4}")
+            if progress.total:
+                filled = round(BAR_WIDTH * progress.done / progress.total)
+                line += f"  {sgr('36', '━' * filled)}{sgr(DIM, '─' * (BAR_WIDTH - filled))}  " \
+                        + sgr(DIM, f"{progress.done}/{progress.total} sources")
+            print(f"\r\033[K{line}", end="", file=sys.stderr, flush=True)
+            n += 1
+            if stop.wait(0.15):
+                return
+
+    thread = threading.Thread(target=animate, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
+        print("\r\033[K", end="", file=sys.stderr, flush=True)
+
+
+def main():
+    as_json = exitnode = False
+    target, forced = None, set()
+    for arg in sys.argv[1:]:
+        if arg in ("-h", "--help"):
+            print(USAGE)
+            return
+        if arg in ("-j", "--json"):
+            as_json = True
+        elif arg == "--exitnode":
+            exitnode = True
+        elif arg in ("-4", "-6"):
+            forced.add(int(arg[1]))
+        elif arg.startswith("-") or target is not None:
+            sys.exit(USAGE)
+        else:
+            target = arg
+    if exitnode and target is not None:
+        die("--exitnode concerne votre propre IP : ne pas donner d'adresse")
+    fancy = not as_json and fancy_terminal()
+    progress = Progress()
+    with waiting("Recherche", progress) if fancy and sys.stderr.isatty() else contextlib.nullcontext():
+        infos, notes = lookup(target, exitnode, tuple(sorted(forced)) or (4, 6), progress)
+    if as_json:  # une IP : un objet (clés à la ipinfo.io) ; IPv4 et IPv6 : une liste d'objets
+        print(json.dumps(infos[0] if len(infos) == 1 else infos, ensure_ascii=False, indent=2))
+        return
+    title, head, sections, links = merge([build(info, alone=len(infos) == 1) for info in infos])
+    (print_card if fancy else print_plain)(title, head + notes, sections, links)
+
+
+if __name__ == "__main__":
+    main()
